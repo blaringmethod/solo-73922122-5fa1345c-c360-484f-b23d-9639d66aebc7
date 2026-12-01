@@ -109,6 +109,78 @@ class ShimSheet(Base):
     )
 
 
+class AcceptanceSession(Base):
+    """A joint acceptance test between two tightened feet.
+
+    ``front_foot_id``/``rear_foot_id`` are plain integers (not foreign keys):
+    readings and their validity must survive a foot being deleted.
+    ``start_feet`` is a snapshot of every foot that was tightened when the test
+    started; only those feet may be used for direct or indirect measurements.
+    """
+
+    __tablename__ = "acceptance_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    front_foot_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    rear_foot_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    front_foot_label: Mapped[str] = mapped_column(String(50), nullable=False)
+    rear_foot_label: Mapped[str] = mapped_column(String(50), nullable=False)
+    tolerance_dmm: Mapped[int] = mapped_column(Integer, nullable=False)
+    # [{foot_id,label,actual_stack,tightening_record_id,instance}]
+    start_feet: Mapped[list[dict]] = mapped_column(JSON, default=list, nullable=False)
+
+    readings: Mapped[list["AcceptanceReading"]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="AcceptanceReading.id",
+    )
+
+
+class AcceptanceReading(Base):
+    """One measured height difference, stored exactly as submitted.
+
+    The ``*_anchor`` strings pin the reading to the *installation* of each
+    foot at submission time (foot identity + tightening record + timestamp).
+    They are never rewritten; validity is re-evaluated when the session is
+    read, so deleting, un-tightening or re-tightening a foot permanently voids
+    every reading that was anchored to its previous installation.
+    """
+
+    __tablename__ = "acceptance_readings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("acceptance_sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    batch_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    submitted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+    front_foot_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    rear_foot_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    front_foot_label: Mapped[str] = mapped_column(String(50), nullable=False)
+    rear_foot_label: Mapped[str] = mapped_column(String(50), nullable=False)
+    # rear height minus front height, in 0.1 mm, as measured
+    rear_minus_front_dmm: Mapped[int] = mapped_column(Integer, nullable=False)
+    # allowed error, in 0.1 mm; the reading is the closed interval
+    # [value - error, value + error]
+    error_dmm: Mapped[int] = mapped_column(Integer, nullable=False)
+    front_anchor: Mapped[str] = mapped_column(String(200), nullable=False)
+    rear_anchor: Mapped[str] = mapped_column(String(200), nullable=False)
+    front_tightening_record_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    rear_tightening_record_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Creation timestamp of each foot row at submission time; together with
+    # the label it detects a foot that was deleted and re-created under a
+    # recycled primary key.
+    front_foot_instance: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    rear_foot_instance: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+
+    session: Mapped[AcceptanceSession] = relationship(back_populates="readings")
+
+
 class SheetLine(Base):
     __tablename__ = "sheet_lines"
 

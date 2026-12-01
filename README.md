@@ -40,6 +40,8 @@ DATABASE_URL=sqlite:///./data/stand.db uvicorn app.main:app --reload
 | `height_records` | 每次登记或更正高度都追加一条，最新的即当前值。 |
 | `tightening_records` | 每次登记/撤销紧固都追加一条，保留实际叠法。 |
 | `shim_sheets` / `sheet_lines` | 配垫单快照：目标高度、各脚建议叠法、用量、返工脚、单据生成时的脚状态与垫片目录。 |
+| `acceptance_sessions` | 接缝实测验收单：前后脚、允许的绝对高差、开测时已紧固脚与时点的快照。 |
+| `acceptance_readings` | 提交的原始读数：前后脚、后脚减前脚的高差、误差上限，以及保存时两端实装的锚点。 |
 
 实际叠法用垫片型号 id 表示，例如 `[1, 2]` 表示一片 1 号垫片加一片 2 号垫片。
 单据行同时返回 `stack_detail`（型号名与厚度），便于现场核对。
@@ -116,12 +118,62 @@ DATABASE_URL=sqlite:///./data/stand.db uvicorn app.main:app --reload
 | POST | `/sheets` | 按最新记录开配垫单 |
 | GET | `/sheets` | 配垫单列表 |
 | GET | `/sheets/{id}` | 配垫单详情 |
+| POST | `/acceptance-sessions` | 开测：选两个已紧固的脚、填允许绝对高差 |
+| GET | `/acceptance-sessions` | 验收单列表（按当前实装实时判定） |
+| GET | `/acceptance-sessions/{id}` | 查单：标出作废读数并给出判定 |
+| POST | `/acceptance-sessions/{id}/readings` | 交数：一次至多 30 笔读数 |
+
+## 接缝实测验收（`app/acceptance.py`）
+
+接缝两侧不便直接架尺时，可借开测时已紧固的其他脚间接测量。
+
+1. **开测** `POST /acceptance-sessions`：按顺序给出前脚、后脚（都须已紧固）和允许的
+   绝对高差 `tolerance_dmm`。服务把此刻**已紧固**的全部脚及其实际叠法记为基准；
+   之后只能在这些脚之间测量。
+2. **交数** `POST /acceptance-sessions/{id}/readings`：一次至多 30 笔，每笔填
+   `front_foot_id`、`rear_foot_id`、`rear_minus_front_dmm`（后脚减前脚）、
+   `error_dmm`（误差上限），尺寸仍是十分之一毫米。读数按提交时的实装原样保存，
+   之后不改写；重复交数按批次 `batch_no` 递增。
+3. **查单** `GET /acceptance-sessions/{id}`：按同一份已提交实装逐笔标出 `valid` 与
+   作废原因，再据此重新计算判定。查单期间现场仍可继续登记实装，不影响已存读数。
+
+计算规则：每笔有效读数视为闭区间 `[高差-误差, 高差+误差]`，全部读数构成一个差分
+约束系统。服务用 Bellman-Ford / Floyd-Warshall 求出待验接缝高差（后脚减前脚）的
+**精确上下界**，只有当整个 `[min, max]` 都落在 `[-tolerance, +tolerance]` 内才判
+`PASSED`，否则 `FAILED` 并给出 `outside_by_dmm`。另有三种状态：
+
+* `INCOMPLETE`：两端之间缺少有效测量路径，`missing_links` 列出需要补测的脚对；
+* `CONFLICT`：有效读数无法同时成立（约束图有负环），`conflict.reading_ids` 给出
+  一组首尾相接的矛盾读数；
+* `PASSED` / `FAILED`：上下界见 `min_dmm` / `max_dmm`，二者均可达。
+
+**作废规则**：读数锚定保存时每端的“脚 + 紧固记录”。开测后只要一端被删除、
+撤销紧固、或重新登记紧固，所有锚定到旧实装的相关读数立即作废——即使后来拧回
+完全相同的叠法也不会复活；被删后重建的脚即使复用了同一个 id，也按新脚处理。
+作废是查询时按当前实装实时判定的，历史读数本身始终保留。
+
+### 在 /docs 对比复紧前后的验收
+
+1. `POST /feet` 登记 A、B、X，并对三者各调一次 `POST /feet/{id}/tightening`
+   （`{"tightened": true, "actual_stack": []}`）。
+2. `POST /acceptance-sessions`，`{"front_foot_id": A, "rear_foot_id": B,
+   "tolerance_dmm": 2}`。
+3. `POST /acceptance-sessions/1/readings`：
+   `A→X = 1 ± 1`、`X→B = 0 ± 1`，直接量两端得 `[-1, 3]`，`FAILED`（超出 1）。
+4. 再开一张 `tolerance_dmm = 100` 的验收单并提交 `A→B = 0 ± 0`、`A→X = 5 ± 0`、
+   `X→B = 0 ± 0`，得到 `CONFLICT`，指出这三笔读数首尾相接矛盾。
+5. 对 X 再调一次 `POST /feet/{id}/tightening`（即使叠法不变），再 `GET` 第 3 步的
+   验收单：两笔读数 `valid=false`，状态变为 `INCOMPLETE`。
+6. 复紧后重新开测并直接提交 `A→B = 1 ± 1`，得到 `PASSED`，`[0, 2]`。
+
+对应测试：`tests/test_acceptance_api.py`、`tests/test_acceptance_solver.py`。
 
 ## 文件
 
 ```
 app/solver.py    纯求解器：候选高度枚举 + 每型号用量 DP
-app/models.py    SQLAlchemy 模型（脚、历史、垫片、单据快照）
+app/acceptance.py 纯区间求解器：差分约束求接缝高差的精确上下界
+app/models.py    SQLAlchemy 模型（脚、历史、垫片、单据快照、验收单与读数）
 app/schemas.py   Pydantic 请求/响应
 app/main.py      FastAPI 路由与单据组装
 app/db.py        SQLite 引擎、建表、外键开启

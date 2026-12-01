@@ -160,3 +160,135 @@ class SheetSummaryOut(UtcTimestampModel):
 
 class DeletedOut(BaseModel):
     deleted: bool = True
+
+
+# -------------------------------------------------------- joint acceptance
+
+MAX_READINGS_PER_SUBMISSION = 30
+
+
+class AcceptanceSessionCreate(BaseModel):
+    front_foot_id: int = Field(description="前脚 id（开测时须已紧固）")
+    rear_foot_id: int = Field(description="后脚 id（开测时须已紧固）")
+    tolerance_dmm: Annotated[
+        Dmm, Field(ge=0, le=100000, description="允许的接缝高差绝对值上限（0 表示必须完全齐平）")
+    ]
+
+    @model_validator(mode="after")
+    def _validate_pair(self):
+        if self.front_foot_id == self.rear_foot_id:
+            raise ValueError("前脚与后脚不能是同一个板脚")
+        return self
+
+
+class AcceptanceReadingIn(BaseModel):
+    front_foot_id: int
+    rear_foot_id: int
+    rear_minus_front_dmm: Annotated[
+        Dmm, Field(ge=-100000, le=100000, description="后脚高度减前脚高度")
+    ]
+    error_dmm: Annotated[
+        Dmm, Field(ge=0, le=100000, description="读数误差上限（±），与高差单位相同")
+    ]
+
+    @model_validator(mode="after")
+    def _validate_pair(self):
+        if self.front_foot_id == self.rear_foot_id:
+            raise ValueError("读数中的前脚与后脚不能是同一个板脚")
+        return self
+
+
+class AcceptanceSubmission(BaseModel):
+    readings: Annotated[
+        list[AcceptanceReadingIn],
+        Field(
+            min_length=1,
+            max_length=MAX_READINGS_PER_SUBMISSION,
+            description=f"一次提交至多 {MAX_READINGS_PER_SUBMISSION} 笔读数",
+        ),
+    ]
+
+
+class AcceptanceFootStateOut(BaseModel):
+    foot_id: int
+    label: str
+    exists: bool
+    tightened: bool
+    actual_stack: list[int]
+    # The installation the session started with, if the foot was tightened then.
+    start_tightening_record_id: int | None
+    current_tightening_record_id: int | None
+    # True only if the foot is still the exact installation it was at start.
+    valid_anchor: bool
+
+
+class AcceptanceReadingOut(BaseModel):
+    id: int
+    batch_no: int
+    submitted_at: datetime
+    front_foot_id: int
+    rear_foot_id: int
+    front_foot_label: str
+    rear_foot_label: str
+    rear_minus_front_dmm: int
+    error_dmm: int
+    interval_dmm: list[int]
+    front_anchor: str
+    rear_anchor: str
+    valid: bool
+    invalid_reasons: list[str]
+
+
+class AcceptanceReadingIssueOut(BaseModel):
+    reading_ids: list[int]
+    description: str
+
+
+class AcceptanceResultOut(BaseModel):
+    status: str  # PASSED / FAILED / CONFLICT / INCOMPLETE
+    message: str
+    checked_at: datetime
+    tolerance_dmm: int
+    min_dmm: int | None
+    max_dmm: int | None
+    # Which side of the tolerance band the whole interval lies on, if any.
+    outside_by_dmm: int | None
+    components: list[list[int]]
+    missing_links: list[list[int]]
+    conflict: AcceptanceReadingIssueOut | None
+    valid_readings_count: int
+    invalid_readings_count: int
+
+
+class AcceptanceSessionOut(BaseModel):
+    id: int
+    created_at: datetime
+    front_foot_id: int
+    rear_foot_id: int
+    front_foot_label: str
+    rear_foot_label: str
+    tolerance_dmm: int
+    start_feet: list[dict]
+    feet: list[AcceptanceFootStateOut]
+    readings: list[AcceptanceReadingOut]
+    result: AcceptanceResultOut
+
+
+class AcceptanceSessionSummaryOut(BaseModel):
+    id: int
+    created_at: datetime
+    front_foot_label: str
+    rear_foot_label: str
+    tolerance_dmm: int
+    status: str
+    min_dmm: int | None
+    max_dmm: int | None
+    valid_readings_count: int
+    invalid_readings_count: int
+
+
+class AcceptanceSubmissionOut(BaseModel):
+    session_id: int
+    batch_no: int
+    submitted: list[AcceptanceReadingOut]
+    session: AcceptanceSessionOut
